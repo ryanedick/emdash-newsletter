@@ -257,6 +257,17 @@ test("preference center: no resubscribe option after a complaint", async () => {
 	assert.deepEqual(await save(b.id), { offered: true, status: "active" });
 });
 
+test("test sends skip suppressed addresses and say so", async () => {
+	const { nl, transport } = await setup();
+	const [a] = await activeSubs(nl, 1);
+	await nl.subscribers.unsubscribe(a.id, "bounce");
+	const c = await nl.campaigns.createCampaign({ subject: "S", content: "C" });
+	const r = await nl.campaigns.sendTest(c.id, [a.email, "me@example.org"]);
+	assert.deepEqual(r.sent, ["me@example.org"]);
+	assert.match(r.errors.join(), new RegExp(`^${a.email}: .*bounced`));
+	assert.equal(transport.sent.length, 1);
+});
+
 test("generic webhook requires the ?key token", async () => {
 	const { nl } = await setup();
 	const [a] = await activeSubs(nl, 1);
