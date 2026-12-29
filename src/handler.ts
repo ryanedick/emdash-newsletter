@@ -68,7 +68,8 @@ function sameOrigin(target: string | null | undefined, base: URL): string | null
 	if (!target) return null;
 	try {
 		const u = new URL(target, base);
-		return u.origin === base.origin ? u.pathname + u.search + u.hash : null;
+		// A path that starts with "//" would be read as another host.
+		return u.origin === base.origin && !u.pathname.startsWith("//") ? u.pathname + u.search + u.hash : null;
 	} catch {
 		return null;
 	}

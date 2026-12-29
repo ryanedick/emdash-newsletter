@@ -483,6 +483,14 @@ test("the sign-up form gives subscribers and new readers the same answer", async
 	assert.deepEqual(await signUp(a.email), await signUp("new3@example.org"));
 });
 
+test("referral links only redirect within the site", async () => {
+	const { nl } = await setup();
+	const handler = createNewsletterHandler(nl);
+	const to = async (target: string) => (await handler(new Request(`https://example.test/newsletter/r/abc?to=${encodeURIComponent(target)}`))).headers.get("location");
+	assert.equal(await to("/posts/one?x=1#top"), "/posts/one?x=1#top");
+	for (const target of ["https://other.test/", "//other.test", "/.//other.test"]) assert.equal(await to(target), "https://example.test", target);
+});
+
 test("preference center updates topics and name", async () => {
 	const { nl, transport } = await setup();
 	await nl.subscribers.saveTopic({ slug: "daily", name: "Daily tip" });
