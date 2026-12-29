@@ -1,6 +1,6 @@
 # emdash-newsletter
 
-A complete newsletter platform for [EmDash](https://github.com/emdash-cms/emdash) sites, in the spirit of beehiiv and Kajabi.
+A complete newsletter platform for [EmDash](https://github.com/emdash-cms/emdash) sites: sign-up forms, campaigns, automations, referrals, sponsor slots and stats, all run from your EmDash admin.
 
 **Your site owns the list. The email provider only delivers.** Subscribers, campaigns, stats and history live in your own database. You can switch from Bird to Mailgun, SES or any SMTP server without losing anything.
 

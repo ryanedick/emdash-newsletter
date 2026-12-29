@@ -1,7 +1,7 @@
 {
   "name": "emdash-newsletter",
   "version": "0.2.0",
-  "description": "A full newsletter platform for EmDash (beehiiv/Kajabi-style): subscribers, double opt-in, campaigns, A/B subjects, segments, automations, referrals, sponsor slots, tracking and a web archive. Sends through Bird, any SMTP server, SparkPost, Mailgun, Postmark, Resend, SendGrid or Amazon SES.",
+  "description": "A complete newsletter platform for EmDash sites: subscribers, double opt-in, campaigns, A/B subjects, segments, automations, referrals, sponsor slots, tracking and a web archive. Sends through Bird, any SMTP server, SparkPost, Mailgun, Postmark, Resend, SendGrid or Amazon SES.",
   "keywords": [
     "emdash",
     "emdash-plugin",
@@ -12,7 +12,6 @@
     "d1",
     "smtp",
     "bird",
-    "beehiiv",
     "mailing-list"
   ],
   "license": "MIT",
