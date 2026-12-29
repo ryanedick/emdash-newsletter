@@ -77,6 +77,18 @@ test("settings: provider form saves per-provider fields and keeps secrets", asyn
 	assert.notEqual((await nl.settings.get()).publicationName, "Hacked");
 });
 
+test("settings: only administrators see the webhook URL and its key", async () => {
+	const { nl } = await setup();
+	const key = new URL(await nl.webhookUrl("bird")).searchParams.get("key")!;
+	const page = { type: "page_load", page: "/settings" };
+	const verify = { type: "block_action", action_id: "settings:verify", page: "/settings" };
+	const nav = { type: "block_action", action_id: "nav:/settings" };
+	for (const input of [page, verify, nav]) {
+		assert.ok(JSON.stringify(await handleAdmin(nl, input, admin)).includes(key));
+		assert.ok(!JSON.stringify(await handleAdmin(nl, input, { role: 40 })).includes(key));
+	}
+});
+
 test("segments, topics and automations through the admin", async () => {
 	const { nl } = await setup();
 	const subs = await activeSubs(nl, 3);
