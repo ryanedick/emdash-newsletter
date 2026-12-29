@@ -21,6 +21,23 @@ test("markdown: structure, buttons, escaping and unsafe links", () => {
 	assert.match(markdownToText("[[Go]](https://x.test) and [a](https://a.test)"), /Go: https:\/\/x\.test and a \(https:\/\/a\.test\)/);
 });
 
+test("markdown: text inside a link or image can't add attributes to the tag", () => {
+	for (const md of [
+		"![see https://x.test/b](https://x.test/i.png)",
+		"[t](https://x.test/`a`) and ![`b`](https://x.test/i.png)",
+		"[x](/![see https://x.test/b](https://x.test/i.png))",
+		"\uE0000\uE001 [a](https://x.test) \uE0009\uE001",
+	]) {
+		const html = markdownToHtml(md, s);
+		// Every tag is a name plus name="value" pairs: nothing broke out of its quotes.
+		for (const tag of html.match(/<[a-z](?:[^>"]|"[^"]*")*>/gi) ?? []) assert.match(tag, /^<[a-z0-9]+(?: [a-z]+="[^"<]*")*>$/, md);
+		assert.ok(!/[\uE000\uE001]/.test(html));
+	}
+	// Bare URLs still become links, on their own and next to formatting.
+	assert.match(markdownToHtml("see https://x.test/a_b_c and **https://y.test**", s), /<a href="https:\/\/x\.test\/a_b_c"[^>]*>https:\/\/x\.test\/a_b_c<\/a>/);
+	assert.match(markdownToHtml("![https://x.test](https://x.test/i.png)", s), /<img src="https:\/\/x\.test\/i\.png" alt="https:\/\/x\.test"/);
+});
+
 test("portable text: marks, links, lists, images and custom blocks", () => {
 	const html = portableTextToHtml(
 		[

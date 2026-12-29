@@ -297,6 +297,29 @@ test("publish → email: content entries become issues once", async () => {
 	assert.match(await page.text(), /Body text here/);
 });
 
+test("web archive: scripts in an HTML issue don't run on the site", async () => {
+	const { nl } = await setup();
+	await activeSubs(nl, 1);
+	const c = await nl.campaigns.createCampaign({
+		subject: "Html issue",
+		contentFormat: "html",
+		publishWeb: true,
+		content: `<style>p{color:red}</style><h2 style="color:#123456" onclick="alert(1)">Hello &amp; welcome</h2><script>alert(1)</script>
+<img src="https://site.test/a.png" alt="A" onerror="alert(1)"><svg><script>alert(1)</script></svg><iframe srcdoc="<script>alert(1)</script>"></iframe>
+<a href="java&#115;cript:alert(1)">bad</a> <a href="{{attr.x|javascript:alert(1)}}">tag</a> <a href="https://site.test/?a=1&amp;b=2" target="_blank">good</a>
+<table width="100%"><tr><td align="center">Cell {{first_name|friend}}</td></tr></table>`,
+	});
+	await nl.campaigns.startCampaign(c.id);
+	const slug = (await nl.campaigns.getCampaign(c.id))!.webSlug;
+	const page = await (await createNewsletterHandler(nl)(new Request(`https://example.test/newsletter/p/${slug}`))).text();
+	const issue = page.slice(page.indexOf('<div class="issue">'), page.indexOf("<hr style"));
+	assert.ok(!/<script|<svg|<iframe|<style|javascript:|\son[a-z]+=|alert\(1\)<\//i.test(issue), issue);
+	assert.match(issue, /<h2 style="color:#123456">Hello &amp; welcome<\/h2>/);
+	assert.match(issue, /<img src="https:\/\/site\.test\/a\.png" alt="A">/);
+	assert.match(issue, /<a href="https:\/\/site\.test\/\?a=1&amp;b=2" target="_blank">good<\/a>/);
+	assert.match(issue, /<table width="100%"><tr><td align="center">Cell friend<\/td><\/tr><\/table>/);
+});
+
 test("publish → email: a future send-at date schedules the issue instead of sending now", async () => {
 	const { nl, transport } = await setup();
 	await nl.settings.update({ autoSend: { collection: "tips", mode: "send", sendAtField: "issue_date", urlPattern: "/tips/{slug}" } });
