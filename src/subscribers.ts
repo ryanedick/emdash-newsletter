@@ -170,17 +170,17 @@ export async function sendConfirmation(core: Core, config: NewsletterConfig, sub
 	const url = await confirmUrl(core, config, sub.id);
 	const vars = { publication: config.publicationName, first_name: sub.firstName, email: sub.email };
 	const styles = emailStyles(config.brand.accentColor);
-	const intro = applyMergeTags(config.confirmation.intro, vars, "text");
+	// Merge after rendering: what a visitor typed is text, not Markdown.
 	const body = renderBody(
 		"markdown",
-		`${intro}\n\n[[Confirm my subscription]](${url})\n\nIf you didn't ask to subscribe, ignore this email and you won't hear from us.`,
+		`${config.confirmation.intro}\n\n[[Confirm my subscription]](${url})\n\nIf you didn't ask to subscribe, ignore this email and you won't hear from us.`,
 		styles,
 	);
 	const done = layout({
 		config,
 		subject: applyMergeTags(config.confirmation.subject, vars, "text"),
-		bodyHtml: body.html,
-		bodyText: body.text,
+		bodyHtml: applyMergeTags(body.html, vars, "html"),
+		bodyText: applyMergeTags(body.text, vars, "text"),
 		unsubscribeUrl: await unsubscribeUrl(core, config, sub.id),
 		preferencesUrl: await preferencesUrl(core, config, sub.id),
 		compact: false,
@@ -249,10 +249,10 @@ export async function activate(core: Core, id: string): Promise<Subscriber | nul
 
 async function sendWelcome(core: Core, config: NewsletterConfig, sub: Subscriber) {
 	const vars = { publication: config.publicationName, first_name: sub.firstName, email: sub.email };
-	const body = renderBody("markdown", applyMergeTags(config.welcome.content, vars, "text"), emailStyles(config.brand.accentColor));
+	const body = renderBody("markdown", config.welcome.content, emailStyles(config.brand.accentColor));
 	const unsub = await unsubscribeUrl(core, config, sub.id);
 	const subject = applyMergeTags(config.welcome.subject, vars, "text");
-	const done = layout({ config, subject, bodyHtml: body.html, bodyText: body.text, unsubscribeUrl: unsub, preferencesUrl: await preferencesUrl(core, config, sub.id) });
+	const done = layout({ config, subject, bodyHtml: applyMergeTags(body.html, vars, "html"), bodyText: applyMergeTags(body.text, vars, "text"), unsubscribeUrl: unsub, preferencesUrl: await preferencesUrl(core, config, sub.id) });
 	await enqueueTransactional(core, {
 		email: sub.email,
 		subscriberId: sub.id,

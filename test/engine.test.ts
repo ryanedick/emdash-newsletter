@@ -26,6 +26,28 @@ test("double opt-in: subscribe sends a confirmation, the link activates", async 
 	assert.equal(await nl.subscribers.confirmByToken(`${token}x`), null);
 });
 
+test("a first name can't add links to the confirmation or welcome email", async () => {
+	const { nl, transport } = await setup();
+	await nl.settings.update({
+		confirmation: { intro: "Hi {{first_name|there}}, confirm for **{{publication}}** below." },
+		welcome: { enabled: true, content: "Welcome {{first_name|friend}}, read [the archive](https://example.test/archive)." },
+	});
+	const name = "[Ann](https://other.test) & co";
+	const r = await nl.subscribers.subscribe({ email: "ann@example.org", firstName: name });
+	assert.ok("subscriber" in r && (await nl.subscribers.activate(r.subscriber.id)));
+	await nl.outbox.drain();
+	assert.equal(transport.sent.length, 2);
+	const [confirmation, welcome] = transport.sent;
+	for (const m of [confirmation, welcome]) {
+		assert.deepEqual(linksIn(m.html).filter((l) => l.includes("other.test")), []);
+		assert.ok(m.html.includes("[Ann](https://other.test) &amp; co"), "the name is shown as typed");
+	}
+	assert.match(confirmation.html, /confirm for <strong>Test Daily<\/strong> below/);
+	assert.ok(linksIn(confirmation.html).some((l) => l.includes("/newsletter/confirm?t=")));
+	assert.ok(linksIn(welcome.html).includes("https://example.test/archive"));
+	assert.match(welcome.text, /read the archive \(https:\/\/example\.test\/archive\)/);
+});
+
 test("stored provider secrets are encrypted at rest", async () => {
 	const { db, nl } = await setup();
 	const row = db.raw.prepare("SELECT value FROM nl_settings WHERE key = 'config'").get() as { value: string };
