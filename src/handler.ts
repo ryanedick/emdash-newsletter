@@ -290,8 +290,8 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 				return html(c.subject, `<h1>${escapeHtml(c.subject)}</h1><p class="muted">${date}</p>${c.preheader ? `<p>${escapeHtml(c.preheader)}</p>` : ""}<p><strong>This issue is for members.</strong></p>${subscribeForm}`, 200);
 			}
 			const body = renderBody(c.contentFormat, c.content, emailStyles(config.brand.accentColor), { baseUrl: config.siteUrl });
-			// Merge tags have no reader here: drop them to their fallbacks.
-			const content = sanitizeHtml(body.html.replace(/\{\{\s*[a-z0-9_.]+\s*(?:\|\s*([^}]*?)\s*)?\}\}/gi, (_, f) => escapeHtml(f ?? "")));
+			// Merge tags have no reader here: drop them to their fallbacks, which are already rendered.
+			const content = sanitizeHtml(body.html.replace(/\{\{\s*[a-z0-9_.]+\s*(?:\|\s*([^}]*?)\s*)?\}\}/gi, (_, f) => f ?? ""));
 			return html(c.subject, `<p class="muted">${date}</p><div class="issue">${content}</div>${subscribeForm}`, 200, {
 				"cache-control": c.webAccess === "public" ? "public, max-age=300" : "private, no-store",
 				link: `<${webIssueUrl(config, c.webSlug ?? c.id)}>; rel="canonical"`,

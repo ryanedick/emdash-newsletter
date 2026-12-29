@@ -53,13 +53,14 @@ export type MergeVars = Record<string, string | number | null | undefined>;
 
 /**
  * `{{first_name}}`, `{{first_name|there}}` (fallback), `{{attr.company}}`.
- * Values are HTML-escaped in HTML mode. Unknown tags render as the fallback or empty.
+ * Unknown tags render as the fallback or empty. In HTML mode, values are escaped;
+ * fallbacks are not, because they're part of the already rendered HTML.
  */
 export function applyMergeTags(input: string, vars: MergeVars, mode: "html" | "text"): string {
 	return input.replace(/\{\{\s*([a-z0-9_.]+)\s*(?:\|\s*([^}]*?)\s*)?\}\}/gi, (_, key: string, fallback?: string) => {
 		const v = vars[key.toLowerCase()];
-		const value = v === undefined || v === null || v === "" ? (fallback ?? "") : String(v);
-		return mode === "html" ? escapeHtml(value) : value;
+		if (v === undefined || v === null || v === "") return fallback ?? "";
+		return mode === "html" ? escapeHtml(String(v)) : String(v);
 	});
 }
 

@@ -49,6 +49,23 @@ test("a first name can't add links to the confirmation or welcome email", async 
 	assert.match(welcome.text, /read the archive \(https:\/\/example\.test\/archive\)/);
 });
 
+test("merge tag fallbacks are escaped once, in emails and in the web archive", async () => {
+	const { nl, transport } = await setup();
+	const text = "Hi {{first_name|y'all & **co**}}!";
+	const shown = "Hi y&#39;all &amp; <strong>co</strong>!";
+	await nl.settings.update({ confirmation: { intro: text }, welcome: { enabled: true, content: text } });
+	const r = await nl.subscribers.subscribe({ email: "ann@example.org" });
+	assert.ok("subscriber" in r && (await nl.subscribers.activate(r.subscriber.id)));
+	const c = await nl.campaigns.createCampaign({ subject: "S", content: text, publishWeb: true });
+	await nl.campaigns.startCampaign(c.id);
+	await nl.outbox.drain();
+	assert.equal(transport.sent.length, 3);
+	for (const m of transport.sent) assert.ok(m.html.includes(shown), m.subject);
+	const slug = (await nl.campaigns.getCampaign(c.id))!.webSlug;
+	const page = await (await createNewsletterHandler(nl)(new Request(`https://example.test/newsletter/p/${slug}`))).text();
+	assert.ok(page.includes(shown));
+});
+
 test("stored provider secrets are encrypted at rest", async () => {
 	const { db, nl } = await setup();
 	const row = db.raw.prepare("SELECT value FROM nl_settings WHERE key = 'config'").get() as { value: string };
