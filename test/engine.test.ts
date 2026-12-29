@@ -468,6 +468,21 @@ test("public subscribe endpoint: honeypot, validation, JSON and referral cookie"
 	assert.ok(transport.sent.some((m) => m.subject.startsWith("Confirm")));
 });
 
+test("the sign-up form gives subscribers and new readers the same answer", async () => {
+	const { nl } = await setup();
+	const [a] = await activeSubs(nl, 1);
+	const handler = createNewsletterHandler(nl);
+	const signUp = async (email: string) => {
+		const res = await handler(new Request("https://example.test/newsletter/subscribe", { method: "POST", body: JSON.stringify({ email }), headers: { "content-type": "application/json" } }));
+		return { status: res.status, body: await res.json() };
+	};
+	assert.deepEqual(await signUp(a.email), await signUp("new1@example.org"));
+	await nl.settings.update({ doubleOptIn: false });
+	assert.deepEqual(await signUp(a.email), await signUp("new2@example.org"));
+	await nl.subscribers.unsubscribe(a.id, "complaint");
+	assert.deepEqual(await signUp(a.email), await signUp("new3@example.org"));
+});
+
 test("preference center updates topics and name", async () => {
 	const { nl, transport } = await setup();
 	await nl.subscribers.saveTopic({ slug: "daily", name: "Daily tip" });

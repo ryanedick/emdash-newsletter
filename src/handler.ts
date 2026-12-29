@@ -177,9 +177,8 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 				ip,
 			});
 			if (res.status === "invalid_email") return reply(false, "That email address doesn't look right.");
-			// A suppressed address gets no email, but the visitor isn't told why.
-			if (res.status === "pending" || (res.status === "suppressed" && config.doubleOptIn)) return reply(true, "Check your inbox and tap the link to confirm your subscription.", 200, { status: "pending" });
-			if (res.status === "already_active") return reply(true, "You're already subscribed. Thanks for reading!", 200, { status: "active" });
+			// One answer whatever the address's status, so the form can't be used to look someone up.
+			if (config.doubleOptIn) return reply(true, "Check your inbox and tap the link to confirm your subscription. Already subscribed? Then you're all set.", 200, { status: "pending" });
 			return reply(true, "You're subscribed!", 200, { status: "active" });
 		}
 
