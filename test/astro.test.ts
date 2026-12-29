@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { newsletter } from "../src/astro/index.ts";
 import { handleAdmin } from "../src/plugin/admin.ts";
+import { newsletterPlugin } from "../src/plugin/index.ts";
 import { setup } from "./helpers.ts";
+
+test("the plugin, the lockfile and the changelog carry the package.json version", () => {
+	const read = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+	const { version } = JSON.parse(read("package.json"));
+	const lock = JSON.parse(read("package-lock.json"));
+	assert.equal(newsletterPlugin().version, version);
+	assert.deepEqual([lock.version, lock.packages[""].version], [version, version]);
+	assert.equal(/^## (\d\S*)/m.exec(read("CHANGELOG.md"))?.[1], version);
+});
 
 test("newsletter() returns the EmDash plugin and an integration that mounts the routes", () => {
 	const nl = newsletter({ d1Binding: "MAIN_DB", config: { publicBasePath: "news/" } });
