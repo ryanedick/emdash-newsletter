@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTransport } from "../src/transport/factory.ts";
-import { birdTransport, mailgunTransport, postmarkTransport } from "../src/transport/http.ts";
+import { birdTransport, mailgunTransport, postmarkTransport, resendTransport } from "../src/transport/http.ts";
 import { buildMime, encodeHeaderText } from "../src/transport/mime.ts";
 import { type SmtpSocket, type SocketConnect, smtpTransport } from "../src/transport/smtp.ts";
 import { b64 } from "../src/util.ts";
@@ -210,6 +210,19 @@ test("Bird: 429 is retryable", async () => {
 	const { f } = fakeFetch(() => new Response("slow down", { status: 429 }));
 	const r = await birdTransport({ apiKey: "bk_us1_abc", fetch: f }).sendBatch([msg("a@example.org")]);
 	assert.equal(!r[0].ok && r[0].error.retryable, true);
+});
+
+test("Resend: a batch carries an idempotency key that is stable across retries", async () => {
+	const { f, calls } = fakeFetch(() => Response.json({ data: [{ id: "re_a" }, { id: "re_b" }] }));
+	const t = resendTransport({ apiKey: "re_key", fetch: f });
+	const batch = [msg("a@example.org", { idempotencyKey: "nl/1" }), msg("b@example.org", { idempotencyKey: "nl/2" })];
+	await t.sendBatch(batch);
+	await t.sendBatch(batch);
+	await t.sendBatch([batch[0]]);
+	const keys = calls.map((c) => (c.init.headers as Record<string, string>)["Idempotency-Key"]);
+	assert.match(keys[0], /^batch\/[0-9a-f]{64}$/);
+	assert.equal(keys[1], keys[0]);
+	assert.notEqual(keys[2], keys[0]);
 });
 
 test("Mailgun: form fields, user variables and EU host", async () => {
