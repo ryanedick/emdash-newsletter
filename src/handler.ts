@@ -21,6 +21,7 @@ import type { Subscriber } from "./core.ts";
 import type { Newsletter } from "./newsletter.ts";
 import { archivePage, defaultShell, messagePage, type PageShell, preferencesPage, unsubscribeConfirmPage } from "./pages.ts";
 import { emailStyles, renderBody } from "./render/email.ts";
+import { sanitizeHtml } from "./render/sanitize.ts";
 import { escapeHtml, normalizeEmail, now } from "./util.ts";
 import { preferencesUrl, unsubscribeUrl, webIssueUrl } from "./links.ts";
 import { publicUrl } from "./core.ts";
@@ -67,7 +68,8 @@ function sameOrigin(target: string | null | undefined, base: URL): string | null
 	if (!target) return null;
 	try {
 		const u = new URL(target, base);
-		return u.origin === base.origin ? u.pathname + u.search + u.hash : null;
+		// A path that starts with "//" would be read as another host.
+		return u.origin === base.origin && !u.pathname.startsWith("//") ? u.pathname + u.search + u.hash : null;
 	} catch {
 		return null;
 	}
@@ -176,8 +178,8 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 				ip,
 			});
 			if (res.status === "invalid_email") return reply(false, "That email address doesn't look right.");
-			if (res.status === "pending") return reply(true, "Check your inbox and tap the link to confirm your subscription.", 200, { status: "pending" });
-			if (res.status === "already_active") return reply(true, "You're already subscribed. Thanks for reading!", 200, { status: "active" });
+			// One answer whatever the address's status, so the form can't be used to look someone up.
+			if (config.doubleOptIn) return reply(true, "Check your inbox and tap the link to confirm your subscription. Already subscribed? Then you're all set.", 200, { status: "pending" });
 			return reply(true, "You're subscribed!", 200, { status: "active" });
 		}
 
@@ -234,10 +236,9 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 				const body = await readBody(request);
 				const chosen = Array.isArray(body.topics) ? body.topics : body.topics ? [body.topics] : [];
 				let updated = await nl.subscribers.updatePreferences(sub.id, { firstName: one(body.first_name), lastName: one(body.last_name), topics: topics.length ? chosen : undefined });
-				if (one(body.resubscribe) && sub.status !== "active") {
-					// Resubscribing from a signed link proves ownership, but complaints need a fresh opt-in.
-					if (sub.status === "complained") await nl.subscribers.subscribe({ email: sub.email, source: "preferences", ip: ipOf(request) });
-					else await nl.subscribers.activate(sub.id);
+				// Resubscribing from a signed link proves ownership, but a complaint stands.
+				if (one(body.resubscribe) && sub.status !== "active" && sub.status !== "complained") {
+					await nl.subscribers.activate(sub.id);
 					updated = await nl.subscribers.getSubscriber(sub.id, true);
 				}
 				return html("Preferences", preferencesPage(updated ?? sub, topics, action, await unsubscribeUrl(core, config, sub.id), true));
@@ -290,7 +291,7 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 			}
 			const body = renderBody(c.contentFormat, c.content, emailStyles(config.brand.accentColor), { baseUrl: config.siteUrl });
 			// Merge tags have no reader here: drop them to their fallbacks.
-			const content = body.html.replace(/\{\{\s*[a-z0-9_.]+\s*(?:\|\s*([^}]*?)\s*)?\}\}/gi, (_, f) => escapeHtml(f ?? ""));
+			const content = sanitizeHtml(body.html.replace(/\{\{\s*[a-z0-9_.]+\s*(?:\|\s*([^}]*?)\s*)?\}\}/gi, (_, f) => escapeHtml(f ?? "")));
 			return html(c.subject, `<p class="muted">${date}</p><div class="issue">${content}</div>${subscribeForm}`, 200, {
 				"cache-control": c.webAccess === "public" ? "public, max-age=300" : "private, no-store",
 				link: `<${webIssueUrl(config, c.webSlug ?? c.id)}>; rel="canonical"`,

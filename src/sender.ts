@@ -79,9 +79,15 @@ async function releaseRate(core: Core, unused: number) {
 	if (unused > 0) await core.db.prepare(`UPDATE nl_rate SET count = MAX(0, count - ?) WHERE key = 'send'`).bind(unused).run();
 }
 
+/**
+ * `IN` list held in one bound JSON array (`JSON.stringify(values)`): D1 allows
+ * at most 100 bound values per query, and one claim can cover more rows than that.
+ */
+const IN_JSON = "IN (SELECT value FROM json_each(?))";
+
 async function claim(core: Core, limit: number, ids?: string[]): Promise<OutboxRow[]> {
 	const t = now();
-	const idFilter = ids?.length ? ` AND id IN (${ids.map(() => "?").join(",")})` : "";
+	const idFilter = ids?.length ? ` AND id ${IN_JSON}` : "";
 	const { results } = await core.db
 		.prepare(
 			`UPDATE nl_outbox SET status = 'sending', locked_until = ?, attempts = attempts + 1
@@ -91,7 +97,7 @@ async function claim(core: Core, limit: number, ids?: string[]): Promise<OutboxR
 			 ) AND status = 'queued'
 			 RETURNING id, kind, campaign_id, automation_id, step, subscriber_id, email, variant, payload, attempts`,
 		)
-		.bind(t + LOCK_MS, t, ...(ids ?? []), limit)
+		.bind(t + LOCK_MS, t, ...(ids?.length ? [JSON.stringify(ids)] : []), limit)
 		.all<OutboxRow>();
 	return results;
 }
@@ -335,13 +341,13 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 		const subs = new Map<string, Subscriber>();
 		const refCounts = new Map<string, number>();
 		if (subIds.length) {
-			const ph = subIds.map(() => "?").join(",");
-			const { results } = await core.db.prepare(`SELECT * FROM nl_subscribers WHERE id IN (${ph})`).bind(...subIds).all();
+			const idList = JSON.stringify(subIds);
+			const { results } = await core.db.prepare(`SELECT * FROM nl_subscribers WHERE id ${IN_JSON}`).bind(idList).all();
 			for (const r of results) subs.set(r.id as string, mapSubscriber(r));
 			if (config.referrals.enabled) {
 				const rc = await core.db
-					.prepare(`SELECT referred_by AS id, COUNT(*) AS n FROM nl_subscribers WHERE status = 'active' AND referred_by IN (${ph}) GROUP BY referred_by`)
-					.bind(...subIds)
+					.prepare(`SELECT referred_by AS id, COUNT(*) AS n FROM nl_subscribers WHERE status = 'active' AND referred_by ${IN_JSON} GROUP BY referred_by`)
+					.bind(idList)
 					.all<{ id: string; n: number }>();
 				for (const r of rc.results) refCounts.set(r.id, r.n);
 			}
@@ -351,18 +357,16 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 		const hideTags = config.sponsors.enabled ? config.sponsors.hideForTags : [];
 		if (subIds.length && hideTags.length) {
 			const { results } = await core.db
-				.prepare(
-					`SELECT DISTINCT subscriber_id FROM nl_tags WHERE tag IN (${hideTags.map(() => "?").join(",")}) AND subscriber_id IN (${subIds.map(() => "?").join(",")})`,
-				)
-				.bind(...hideTags, ...subIds)
+				.prepare(`SELECT DISTINCT subscriber_id FROM nl_tags WHERE tag ${IN_JSON} AND subscriber_id ${IN_JSON}`)
+				.bind(JSON.stringify(hideTags), JSON.stringify(subIds))
 				.all<{ subscriber_id: string }>();
 			for (const r of results) noAds.add(r.subscriber_id);
 		}
 		const suppressed = new Set(
 			(
 				await core.db
-					.prepare(`SELECT email FROM nl_suppressions WHERE email IN (${rows.map(() => "?").join(",")})`)
-					.bind(...rows.map((r) => r.email))
+					.prepare(`SELECT email FROM nl_suppressions WHERE email ${IN_JSON}`)
+					.bind(JSON.stringify(rows.map((r) => r.email)))
 					.all<{ email: string }>()
 			).results.map((r) => r.email),
 		);
@@ -382,10 +386,14 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 						skip(row, "missing payload");
 						continue;
 					}
-					// Confirmations go to pending/suppressed addresses on purpose, except hard bounces.
+					// Confirmations go to pending addresses on purpose, but never after a complaint or hard bounce.
 					const sub = row.subscriber_id ? subs.get(row.subscriber_id) : undefined;
 					if (sub?.status === "bounced" || sub?.status === "complained") {
 						skip(row, `subscriber ${sub.status}`);
+						continue;
+					}
+					if (sub && suppressed.has(row.email)) {
+						skip(row, "suppressed");
 						continue;
 					}
 					ready.push({
@@ -436,6 +444,12 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 			}
 		}
 
+		// Save after every batch, so a worker that dies mid-send repeats at most one.
+		const save = async () => {
+			const todo = updates.splice(0);
+			for (let i = 0; i < todo.length; i += 50) await core.db.batch(todo.slice(i, i + 50));
+		};
+		await save();
 		for (let i = 0; i < ready.length; i += chunk) {
 			const part = ready.slice(i, i + chunk);
 			const results = await transport.sendBatch(part.map((p) => p.msg));
@@ -472,8 +486,8 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 					}
 				}
 			});
+			await save();
 		}
-		for (let i = 0; i < updates.length; i += 50) await core.db.batch(updates.slice(i, i + 50));
 		if (opts.ids) break;
 	}
 	return result;

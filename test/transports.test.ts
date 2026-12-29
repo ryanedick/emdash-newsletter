@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTransport } from "../src/transport/factory.ts";
-import { birdTransport, mailgunTransport, postmarkTransport } from "../src/transport/http.ts";
+import { birdTransport, mailgunTransport, postmarkTransport, resendTransport } from "../src/transport/http.ts";
 import { buildMime, encodeHeaderText } from "../src/transport/mime.ts";
 import { type SmtpSocket, type SocketConnect, smtpTransport } from "../src/transport/smtp.ts";
 import { b64 } from "../src/util.ts";
 
 /** Scripted SMTP server. Records the session; `respond` decides replies. */
-function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: boolean } = {}) {
+function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: boolean; loginOnly?: boolean } = {}) {
 	const log: string[] = [];
 	const messages: string[] = [];
 	let tlsActive = false;
@@ -17,6 +17,7 @@ function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: bo
 		tlsActive = options.secureTransport === "on";
 		let push!: (s: string) => void;
 		let inData = false;
+		let loginStep = 0;
 		let dataBuf = "";
 		const make = (): SmtpSocket => {
 			const readable = new ReadableStream<Uint8Array>({
@@ -46,11 +47,20 @@ function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: bo
 						if (cmd === "EHLO") {
 							const caps = ["250-hello", "250-8BITMIME"];
 							if (opts.starttls && !tlsActive) caps.push("250-STARTTLS");
-							if (tlsActive || !opts.starttls) caps.push("250-AUTH PLAIN LOGIN");
+							if (tlsActive || !opts.starttls) caps.push(opts.loginOnly ? "250-AUTH LOGIN" : "250-AUTH PLAIN LOGIN");
 							caps.push("250 SIZE 1000");
 							push(`${caps.join("\r\n")}\r\n`);
 						} else if (cmd === "STARTTLS") push("220 ready\r\n");
-						else if (cmd === "AUTH") push(opts.authFail ? "535 5.7.8 bad credentials\r\n" : "235 ok\r\n");
+						else if (line === "AUTH LOGIN") {
+							loginStep = 1;
+							push("334 VXNlcm5hbWU6\r\n");
+						} else if (loginStep === 1) {
+							loginStep = 2;
+							push("334 UGFzc3dvcmQ6\r\n");
+						} else if (loginStep === 2) {
+							loginStep = 0;
+							push(opts.authFail ? "535 5.7.8 bad credentials\r\n" : "235 ok\r\n");
+						} else if (cmd === "AUTH") push(opts.authFail ? "535 5.7.8 bad credentials\r\n" : "235 ok\r\n");
 						else if (cmd === "MAIL") push("250 ok\r\n");
 						else if (cmd === "RCPT") push(opts.rejectRcpt && line.includes(opts.rejectRcpt) ? "550 5.1.1 no such user\r\n" : "250 ok\r\n");
 						else if (cmd === "DATA") {
@@ -126,6 +136,21 @@ test("SMTP: bad credentials fail the whole batch without retry", async () => {
 	assert.equal(server.messages.length, 0);
 });
 
+test("SMTP: a failed login never puts the username or password in the error", async () => {
+	for (const loginOnly of [true, false]) {
+		const server = fakeSmtp({ authFail: true, loginOnly });
+		const t = smtpTransport({ host: "smtp.test", port: 465, security: "tls", username: "mail-user", password: "mail-pass", connect: server.connect });
+		const [r] = await t.sendBatch([msg("a@example.org")]);
+		const text = `${!r.ok && r.error.message} ${(await t.verify!()).detail}`;
+		assert.match(text, loginOnly ? /535 after AUTH LOGIN password/ : /535 after AUTH PLAIN/);
+		for (const secret of ["mail-user", "mail-pass"]) {
+			assert.ok(!text.includes(secret));
+			assert.ok(!text.includes(b64.encode(new TextEncoder().encode(secret))));
+		}
+		assert.ok(!text.includes(b64.encode(new TextEncoder().encode("\u0000mail-user\u0000mail-pass"))));
+	}
+});
+
 test("SMTP: refuses credentials over plaintext", () => {
 	assert.throws(() => smtpTransport({ host: "h", port: 25, security: "none", username: "u", password: "p" }));
 });
@@ -185,6 +210,19 @@ test("Bird: 429 is retryable", async () => {
 	const { f } = fakeFetch(() => new Response("slow down", { status: 429 }));
 	const r = await birdTransport({ apiKey: "bk_us1_abc", fetch: f }).sendBatch([msg("a@example.org")]);
 	assert.equal(!r[0].ok && r[0].error.retryable, true);
+});
+
+test("Resend: a batch carries an idempotency key that is stable across retries", async () => {
+	const { f, calls } = fakeFetch(() => Response.json({ data: [{ id: "re_a" }, { id: "re_b" }] }));
+	const t = resendTransport({ apiKey: "re_key", fetch: f });
+	const batch = [msg("a@example.org", { idempotencyKey: "nl/1" }), msg("b@example.org", { idempotencyKey: "nl/2" })];
+	await t.sendBatch(batch);
+	await t.sendBatch(batch);
+	await t.sendBatch([batch[0]]);
+	const keys = calls.map((c) => (c.init.headers as Record<string, string>)["Idempotency-Key"]);
+	assert.match(keys[0], /^batch\/[0-9a-f]{64}$/);
+	assert.equal(keys[1], keys[0]);
+	assert.notEqual(keys[2], keys[0]);
 });
 
 test("Mailgun: form fields, user variables and EU host", async () => {

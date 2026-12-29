@@ -9,27 +9,31 @@ import { escapeHtml } from "../util.ts";
 import { type EmailStyles, safeUrl } from "./styles.ts";
 
 function inline(src: string, s: EmailStyles): string {
-	let out = escapeHtml(src);
+	// Finished tags are set aside behind private-use markers, so the rules below
+	// only ever see text and can't add markup inside an attribute.
+	const tags: string[] = [];
+	const tag = (html: string) => `\uE000${tags.push(html) - 1}\uE001`;
+	let out = escapeHtml(src.replace(/[\uE000\uE001]/g, ""));
 	// Images before links. URLs were escaped above, so unescape &amp; inside them.
-	out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+	out = out.replace(/!\[([^\]]*)\]\(([^)\s\uE000]+)\)/g, (_, alt, url) => {
 		const u = safeUrl(url.replace(/&amp;/g, "&"));
-		return u ? `<img src="${escapeHtml(u)}" alt="${alt}" style="${s.img}">` : "";
+		return u ? tag(`<img src="${escapeHtml(u)}" alt="${alt}" style="${s.img}">`) : "";
 	});
-	out = out.replace(/\[\[([^\]]+)\]\]\(([^)\s]+)\)/g, (_, label, url) => {
+	out = out.replace(/\[\[([^\]]+)\]\]\(([^)\s\uE000]+)\)/g, (_, label, url) => {
 		const u = safeUrl(url.replace(/&amp;/g, "&"));
-		return u ? `<a href="${escapeHtml(u)}" style="${s.button}">${label}</a>` : label;
+		return u ? `${tag(`<a href="${escapeHtml(u)}" style="${s.button}">`)}${label}</a>` : label;
 	});
-	out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, text, url) => {
+	out = out.replace(/\[([^\]]+)\]\(([^)\s\uE000]+)\)/g, (_, text, url) => {
 		const u = safeUrl(url.replace(/&amp;/g, "&"));
-		return u ? `<a href="${escapeHtml(u)}" style="${s.link}">${text}</a>` : text;
+		return u ? `${tag(`<a href="${escapeHtml(u)}" style="${s.link}">`)}${text}</a>` : text;
 	});
-	out = out.replace(/`([^`]+)`/g, `<code style="${s.code}">$1</code>`);
+	out = out.replace(/`([^`]+)`/g, (_, code) => `${tag(`<code style="${s.code}">`)}${code}</code>`);
 	out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/__([^_]+)__/g, "<strong>$1</strong>");
 	out = out.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>").replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, "$1<em>$2</em>");
 	out = out.replace(/~~([^~]+)~~/g, "<s>$1</s>");
 	// Bare URLs
-	out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, pre, url) => `${pre}<a href="${url}" style="${s.link}">${url}</a>`);
-	return out;
+	out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)\uE000]+)/g, (_, pre, url) => `${pre}${tag(`<a href="${url}" style="${s.link}">`)}${url}</a>`);
+	return out.replace(/\uE000(\d+)\uE001/g, (_, i) => tags[Number(i)]);
 }
 
 export function markdownToHtml(md: string, s: EmailStyles): string {

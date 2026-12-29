@@ -3,6 +3,9 @@ import type { Db, DbStatement } from "../src/db.ts";
 import { createNewsletter, type NewsletterOptions } from "../src/newsletter.ts";
 import type { BatchItemResult, EmailTransport, OutboundEmail } from "../src/transport/types.ts";
 
+/** D1 refuses a query with more bound values than this; plain SQLite allows far more. */
+const D1_MAX_BOUND = 100;
+
 /** D1-compatible wrapper over node:sqlite, so tests run the real SQL. */
 export function sqliteDb(): Db & { raw: DatabaseSync } {
 	const raw = new DatabaseSync(":memory:");
@@ -10,7 +13,10 @@ export function sqliteDb(): Db & { raw: DatabaseSync } {
 	const norm = (v: unknown) => (v === undefined ? null : typeof v === "boolean" ? (v ? 1 : 0) : v);
 	function stmt(sql: string, values: unknown[] = []): DbStatement & { exec(): unknown } {
 		const s: DbStatement & { exec(): unknown } = {
-			bind: (...v: unknown[]) => stmt(sql, v),
+			bind(...v: unknown[]) {
+				if (v.length > D1_MAX_BOUND) throw new Error(`too many SQL variables (${v.length})`);
+				return stmt(sql, v);
+			},
 			async first<T>() {
 				const r = raw.prepare(sql).all(...(values.map(norm) as never[]));
 				return (r[0] ?? null) as T | null;

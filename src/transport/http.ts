@@ -53,6 +53,11 @@ function batchFail(messages: OutboundEmail[], err: unknown, provider: string): B
 /** Tag values providers accept: ASCII letters, digits, `_` and `-`. */
 const tagSafe = (s: string, max = 64) => s.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, max);
 
+/** One key for a whole batch, the same each time the same messages are retried. */
+async function batchKey(messages: OutboundEmail[]): Promise<string | undefined> {
+	return messages.every((m) => m.idempotencyKey) ? `batch/${await sha256Hex(messages.map((m) => m.idempotencyKey).join(","))}` : undefined;
+}
+
 // ───────────────────────────────── Bird ─────────────────────────────────
 
 export interface BirdConfig {
@@ -117,10 +122,9 @@ export function birdTransport(config: BirdConfig): EmailTransport {
 		if (messages.length === 0) return [];
 		if (messages.length > 100) throw new Error("birdTransport: batches are limited to 100 messages");
 		try {
-			const idem = messages.every((m) => m.idempotencyKey) ? `batch/${await sha256Hex(messages.map((m) => m.idempotencyKey).join(","))}` : undefined;
 			const res = await call(provider, f, `${base}/v1/email/batches`, {
 				method: "POST",
-				headers: headers(idem),
+				headers: headers(await batchKey(messages)),
 				body: JSON.stringify({ messages: messages.map(item) }),
 			}, "batch send");
 			const data = ((await res.json()) as { data?: { id?: string }[] }).data ?? [];
@@ -359,7 +363,7 @@ export function resendTransport(config: ResendConfig): EmailTransport {
 		try {
 			const res = await call(provider, f, "https://api.resend.com/emails/batch", {
 				method: "POST",
-				headers: headers(),
+				headers: headers(await batchKey(messages)),
 				body: JSON.stringify(messages.map(item)),
 			}, "batch send");
 			const data = ((await res.json()) as { data?: { id: string }[] }).data ?? [];

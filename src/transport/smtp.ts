@@ -120,12 +120,12 @@ class Session {
 		await this.#withTimeout(this.#writer.write(utf8.encode(data)), "write");
 	}
 
-	async command(line: string, expect: number[], sensitive = false): Promise<Reply> {
+	/** Pass `label` for lines that carry credentials: errors show it instead of the line. */
+	async command(line: string, expect: number[], label?: string): Promise<Reply> {
 		await this.write(`${line}\r\n`);
 		const reply = await this.read();
 		if (!expect.includes(reply.code)) {
-			const shown = sensitive ? line.split(" ").slice(0, 2).join(" ") : line.slice(0, 60);
-			throw this.replyError(reply, shown);
+			throw this.replyError(reply, label ?? line.slice(0, 60));
 		}
 		return reply;
 	}
@@ -225,11 +225,11 @@ export function smtpTransport(config: SmtpConfig): EmailTransport {
 				const pass = config.password ?? "";
 				if (s.authMechs.has("PLAIN") || s.authMechs.size === 0) {
 					const token = b64.encode(utf8.encode(`\u0000${user}\u0000${pass}`));
-					await s.command(`AUTH PLAIN ${token}`, [235], true);
+					await s.command(`AUTH PLAIN ${token}`, [235], "AUTH PLAIN");
 				} else if (s.authMechs.has("LOGIN")) {
 					await s.command("AUTH LOGIN", [334]);
-					await s.command(b64.encode(utf8.encode(user)), [334], true);
-					await s.command(b64.encode(utf8.encode(pass)), [235], true);
+					await s.command(b64.encode(utf8.encode(user)), [334], "AUTH LOGIN username");
+					await s.command(b64.encode(utf8.encode(pass)), [235], "AUTH LOGIN password");
 				} else {
 					throw new EmailSendError(provider, "E_AUTH_UNSUPPORTED", `No supported AUTH mechanism (${[...s.authMechs].join(", ")})`, {
 						retryable: false,

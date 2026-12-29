@@ -32,6 +32,8 @@ export type SubscribeResult =
 	| { status: "pending"; subscriber: Subscriber }
 	| { status: "active"; subscriber: Subscriber }
 	| { status: "already_active"; subscriber: Subscriber }
+	/** The address complained or hard-bounced. Nothing was changed or sent. */
+	| { status: "suppressed" }
 	| { status: "invalid_email" };
 
 const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) || null : null);
@@ -100,6 +102,11 @@ export async function subscribe(core: Core, input: SubscribeInput): Promise<Subs
 		return { status: "already_active", subscriber: sub };
 	}
 
+	// Anyone can type an address into the form, so that alone never lifts a
+	// complaint or bounce. Staff can still vouch for an address that bounced.
+	const block = await core.db.prepare(`SELECT reason FROM nl_suppressions WHERE email = ?`).bind(email).first<{ reason: string }>();
+	if (block && (block.reason === "complaint" || !input.confirmed)) return { status: "suppressed" };
+
 	if (!sub) {
 		let referredBy: string | null = null;
 		if (input.ref) {
@@ -132,7 +139,7 @@ export async function subscribe(core: Core, input: SubscribeInput): Promise<Subs
 		sub = (await getSubscriberByEmail(core, email))!;
 		await addTags(core, sub.id, [...(input.tags ?? []), ...(await topicTags(core, config, input.topics))], { trigger: false });
 	} else {
-		// Coming back after unsubscribing or bouncing: they must confirm again.
+		// Coming back after unsubscribing: they must confirm again.
 		await core.db
 			.prepare(
 				`UPDATE nl_subscribers SET status = 'pending', first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name),
@@ -163,17 +170,17 @@ export async function sendConfirmation(core: Core, config: NewsletterConfig, sub
 	const url = await confirmUrl(core, config, sub.id);
 	const vars = { publication: config.publicationName, first_name: sub.firstName, email: sub.email };
 	const styles = emailStyles(config.brand.accentColor);
-	const intro = applyMergeTags(config.confirmation.intro, vars, "text");
+	// Merge after rendering: what a visitor typed is text, not Markdown.
 	const body = renderBody(
 		"markdown",
-		`${intro}\n\n[[Confirm my subscription]](${url})\n\nIf you didn't ask to subscribe, ignore this email and you won't hear from us.`,
+		`${config.confirmation.intro}\n\n[[Confirm my subscription]](${url})\n\nIf you didn't ask to subscribe, ignore this email and you won't hear from us.`,
 		styles,
 	);
 	const done = layout({
 		config,
 		subject: applyMergeTags(config.confirmation.subject, vars, "text"),
-		bodyHtml: body.html,
-		bodyText: body.text,
+		bodyHtml: applyMergeTags(body.html, vars, "html"),
+		bodyText: applyMergeTags(body.text, vars, "text"),
 		unsubscribeUrl: await unsubscribeUrl(core, config, sub.id),
 		preferencesUrl: await preferencesUrl(core, config, sub.id),
 		compact: false,
@@ -242,10 +249,10 @@ export async function activate(core: Core, id: string): Promise<Subscriber | nul
 
 async function sendWelcome(core: Core, config: NewsletterConfig, sub: Subscriber) {
 	const vars = { publication: config.publicationName, first_name: sub.firstName, email: sub.email };
-	const body = renderBody("markdown", applyMergeTags(config.welcome.content, vars, "text"), emailStyles(config.brand.accentColor));
+	const body = renderBody("markdown", config.welcome.content, emailStyles(config.brand.accentColor));
 	const unsub = await unsubscribeUrl(core, config, sub.id);
 	const subject = applyMergeTags(config.welcome.subject, vars, "text");
-	const done = layout({ config, subject, bodyHtml: body.html, bodyText: body.text, unsubscribeUrl: unsub, preferencesUrl: await preferencesUrl(core, config, sub.id) });
+	const done = layout({ config, subject, bodyHtml: applyMergeTags(body.html, vars, "html"), bodyText: applyMergeTags(body.text, vars, "text"), unsubscribeUrl: unsub, preferencesUrl: await preferencesUrl(core, config, sub.id) });
 	await enqueueTransactional(core, {
 		email: sub.email,
 		subscriberId: sub.id,
@@ -516,6 +523,8 @@ export interface ImportResult {
 	updated: number;
 	invalid: number;
 	total: number;
+	/** Skipped because the address complained or bounced before. Only set when there are any. */
+	suppressed?: number;
 }
 
 /**
@@ -554,7 +563,7 @@ export async function importCsv(core: Core, csv: string, opts: { tags?: string[]
 			result.updated++;
 			continue;
 		}
-		await subscribe(core, {
+		const res = await subscribe(core, {
 			email,
 			firstName: first,
 			lastName: last,
@@ -563,7 +572,8 @@ export async function importCsv(core: Core, csv: string, opts: { tags?: string[]
 			attributes,
 			confirmed: opts.status !== "pending",
 		});
-		result.added++;
+		if (res.status === "suppressed") result.suppressed = (result.suppressed ?? 0) + 1;
+		else result.added++;
 	}
 	return result;
 }

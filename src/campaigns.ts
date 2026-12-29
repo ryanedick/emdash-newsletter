@@ -443,6 +443,10 @@ export async function sendTest(core: Core, id: string, emails: string[]): Promis
 	const c = await getCampaign(core, id);
 	const out = { sent: [] as string[], errors: [] as string[] };
 	for (const email of list) {
+		if (await core.db.prepare(`SELECT 1 FROM nl_suppressions WHERE email = ?`).bind(email).first()) {
+			out.errors.push(`${email}: not sent, this address bounced or marked an email as spam before`);
+			continue;
+		}
 		for (const variant of c?.subjectB && c.abTestPct > 0 ? (["a", "b"] as const) : (["a"] as const)) {
 			const msg = await renderCampaignFor(core, id, email, variant);
 			msg.subject = `[Test${variant === "b" ? " B" : ""}] ${msg.subject}`;

@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createNewsletterHandler } from "../src/handler.ts";
 import { hmacSha256 } from "../src/crypto.ts";
+import { drain, enqueueTransactional } from "../src/sender.ts";
 import { b64 } from "../src/util.ts";
-import { activeSubs, linksIn, setup } from "./helpers.ts";
+import { activeSubs, fakeTransport, linksIn, setup } from "./helpers.ts";
 
 test("double opt-in: subscribe sends a confirmation, the link activates", async () => {
 	const { nl, transport } = await setup();
@@ -24,6 +25,28 @@ test("double opt-in: subscribe sends a confirmation, the link activates", async 
 	assert.equal(transport.sent.length, 1);
 	// A tampered token is rejected.
 	assert.equal(await nl.subscribers.confirmByToken(`${token}x`), null);
+});
+
+test("a first name can't add links to the confirmation or welcome email", async () => {
+	const { nl, transport } = await setup();
+	await nl.settings.update({
+		confirmation: { intro: "Hi {{first_name|there}}, confirm for **{{publication}}** below." },
+		welcome: { enabled: true, content: "Welcome {{first_name|friend}}, read [the archive](https://example.test/archive)." },
+	});
+	const name = "[Ann](https://other.test) & co";
+	const r = await nl.subscribers.subscribe({ email: "ann@example.org", firstName: name });
+	assert.ok("subscriber" in r && (await nl.subscribers.activate(r.subscriber.id)));
+	await nl.outbox.drain();
+	assert.equal(transport.sent.length, 2);
+	const [confirmation, welcome] = transport.sent;
+	for (const m of [confirmation, welcome]) {
+		assert.deepEqual(linksIn(m.html).filter((l) => l.includes("other.test")), []);
+		assert.ok(m.html.includes("[Ann](https://other.test) &amp; co"), "the name is shown as typed");
+	}
+	assert.match(confirmation.html, /confirm for <strong>Test Daily<\/strong> below/);
+	assert.ok(linksIn(confirmation.html).some((l) => l.includes("/newsletter/confirm?t=")));
+	assert.ok(linksIn(welcome.html).includes("https://example.test/archive"));
+	assert.match(welcome.text, /read the archive \(https:\/\/example\.test\/archive\)/);
 });
 
 test("stored provider secrets are encrypted at rest", async () => {
@@ -154,6 +177,46 @@ test("A/B subject test sends to a sample, then the winner goes to everyone else"
 	assert.equal(after?.status, "sent");
 });
 
+test("a list larger than D1's bound value limit is sent in full", async () => {
+	const { db, nl, transport } = await setup();
+	await nl.settings.update({
+		referrals: { enabled: true, milestones: [] },
+		sponsors: { enabled: true, autoIssuesOnly: false, hideForTags: ["plan:pro"] },
+	});
+	const date = new Date().toISOString().slice(0, 10);
+	assert.ok((await nl.sponsors.bookSponsorSlot({ date, sponsor: "Acme", headline: "Acme ad", url: "https://acme.example" })).ok);
+	const subs = await activeSubs(nl, 250);
+	// Readers past the first hundred, so a lookup that stopped there would miss them.
+	await nl.subscribers.addTags(subs[180].id, ["plan:pro"]);
+	db.raw.prepare("UPDATE nl_subscribers SET referred_by = ? WHERE id = ?").run(subs[190].id, subs[0].id);
+
+	const c = await nl.campaigns.createCampaign({ subject: "Big", content: "Referrals: {{ referral_count }}." });
+	await nl.campaigns.startCampaign(c.id);
+	// Suppressed after the campaign was queued, so only the sender can catch it.
+	db.raw.prepare("INSERT INTO nl_suppressions (email, reason, created_at) VALUES (?, 'complaint', 0)").run(subs[200].email);
+	const r = await nl.tick();
+
+	assert.deepEqual([r.outbox.sent, r.outbox.skipped], [249, 1]);
+	const to = new Map(transport.sent.map((m) => [typeof m.to === "string" ? m.to : (m.to as { email: string }).email, m]));
+	assert.equal(to.size, 249);
+	assert.ok(!to.has(subs[200].email), "the suppressed reader is left out");
+	assert.match(to.get(subs[190].email)!.text, /Referrals: 1\./);
+	assert.match(to.get(subs[189].email)!.text, /Referrals: 0\./);
+	assert.doesNotMatch(to.get(subs[180].email)!.html, /Acme ad/);
+	assert.match(to.get(subs[181].email)!.html, /Acme ad/);
+});
+
+test("drain accepts more outbox ids than D1's bound value limit", async () => {
+	const { nl, transport } = await setup();
+	const ids: string[] = [];
+	for (let i = 0; i < 150; i++) {
+		ids.push(await enqueueTransactional(nl.core, { email: `r${i}@example.org`, subject: "Hi", html: "<p>Hi</p>", text: "Hi" }));
+	}
+	const r = await drain(nl.core, { ids: ids.slice(1) });
+	assert.equal(r.sent, 149);
+	assert.ok(!transport.sent.some((m) => m.to === "r0@example.org"), "a row that wasn't asked for stays queued");
+});
+
 test("Bird webhook: signed hard bounce suppresses the reader", async () => {
 	const { nl, transport } = await setup();
 	const secretBytes = new TextEncoder().encode("bird-webhook-secret-bytes");
@@ -178,6 +241,72 @@ test("Bird webhook: signed hard bounce suppresses the reader", async () => {
 	const replay = await handler(new Request("https://example.test/newsletter/webhooks/bird", { method: "POST", body, headers: { "webhook-id": id, "webhook-timestamp": ts, "webhook-signature": `v1,${sig}` } }));
 	assert.equal((await replay.json()).ignored, 1);
 	assert.equal((await nl.analytics.campaignStats(c.id)).bounced, 1);
+});
+
+test("signing up again doesn't restart mail to an address that complained or bounced", async () => {
+	const { nl, transport } = await setup();
+	const [a, b] = await activeSubs(nl, 2);
+	await nl.subscribers.unsubscribe(a.id, "complaint");
+	await nl.subscribers.unsubscribe(b.id, "bounce");
+	const handler = createNewsletterHandler(nl);
+	const signUp = async (email: string) => {
+		const res = await handler(new Request("https://example.test/newsletter/subscribe", { method: "POST", body: JSON.stringify({ email }), headers: { "content-type": "application/json" } }));
+		return { status: res.status, body: await res.json() };
+	};
+	const fresh = await signUp("fresh@example.org");
+	assert.equal(transport.sent.length, 1);
+	assert.deepEqual(await signUp(a.email), fresh, "the visitor sees the same answer");
+	assert.deepEqual(await signUp(b.email), fresh);
+	assert.equal(transport.sent.length, 1, "no confirmation goes out");
+	assert.equal((await nl.subscribers.getSubscriber(a.id))?.status, "complained");
+	assert.equal((await nl.subscribers.getSubscriber(b.id))?.status, "bounced");
+	// Even when the subscriber was removed since.
+	await nl.subscribers.deleteSubscriber(a.id);
+	assert.equal((await nl.subscribers.subscribe({ email: a.email })).status, "suppressed");
+	assert.equal(await nl.subscribers.getSubscriberByEmail(a.email), null);
+	// Staff can still vouch for a bounced address, not for one that complained.
+	assert.equal((await nl.subscribers.subscribe({ email: a.email, confirmed: true })).status, "suppressed");
+	assert.equal((await nl.subscribers.subscribe({ email: b.email, confirmed: true })).status, "active");
+	assert.deepEqual(await nl.subscribers.importCsv(`email\n${a.email}\nnew@example.org\n`), { added: 1, updated: 0, invalid: 0, total: 2, suppressed: 1 });
+});
+
+test("queued confirmation and welcome emails skip suppressed addresses", async () => {
+	const { db, nl, transport } = await setup();
+	const [a] = await activeSubs(nl, 1);
+	db.raw.prepare("INSERT INTO nl_suppressions (email, reason, created_at) VALUES (?, 'complaint', 0)").run(a.email);
+	const mail = { subject: "S", html: "<p>H</p>", text: "H" };
+	await nl.outbox.enqueueTransactional({ email: a.email, subscriberId: a.id, ...mail });
+	const r = await nl.outbox.drain();
+	assert.equal(r.skipped, 1);
+	assert.equal(transport.sent.length, 0);
+});
+
+test("preference center: no resubscribe option after a complaint", async () => {
+	const { nl } = await setup();
+	const [a, b] = await activeSubs(nl, 2);
+	const { preferencesUrl } = await import("../src/links.ts");
+	const handler = createNewsletterHandler(nl);
+	const save = async (id: string) => {
+		const url = await preferencesUrl(nl.core, await nl.settings.get(), id);
+		const page = await (await handler(new Request(url))).text();
+		await handler(new Request(url, { method: "POST", body: new URLSearchParams({ resubscribe: "1" }) }));
+		return { offered: page.includes('name="resubscribe"'), status: (await nl.subscribers.getSubscriber(id))?.status };
+	};
+	await nl.subscribers.unsubscribe(a.id, "complaint");
+	await nl.subscribers.unsubscribe(b.id, "link");
+	assert.deepEqual(await save(a.id), { offered: false, status: "complained" });
+	assert.deepEqual(await save(b.id), { offered: true, status: "active" });
+});
+
+test("test sends skip suppressed addresses and say so", async () => {
+	const { nl, transport } = await setup();
+	const [a] = await activeSubs(nl, 1);
+	await nl.subscribers.unsubscribe(a.id, "bounce");
+	const c = await nl.campaigns.createCampaign({ subject: "S", content: "C" });
+	const r = await nl.campaigns.sendTest(c.id, [a.email, "me@example.org"]);
+	assert.deepEqual(r.sent, ["me@example.org"]);
+	assert.match(r.errors.join(), new RegExp(`^${a.email}: .*bounced`));
+	assert.equal(transport.sent.length, 1);
 });
 
 test("generic webhook requires the ?key token", async () => {
@@ -249,6 +378,29 @@ test("transient send errors retry with backoff; permanent recipient errors bounc
 	assert.equal((await nl.campaigns.getCampaign(c.id))?.status, "sent");
 });
 
+test("each provider batch is saved before the next one goes out", async () => {
+	const transport = fakeTransport(2);
+	const { db, nl } = await setup({ transport });
+	await activeSubs(nl, 4);
+	const c = await nl.campaigns.createCampaign({ subject: "S", content: "C" });
+	await nl.campaigns.startCampaign(c.id);
+	const send = transport.sendBatch;
+	let calls = 0;
+	transport.sendBatch = async (ms) => {
+		if (++calls === 2) throw new Error("the worker was stopped");
+		return send(ms);
+	};
+	await assert.rejects(nl.outbox.drain());
+	const saved = db.raw.prepare("SELECT COUNT(*) AS n FROM nl_outbox WHERE status = 'sent'").get() as { n: number };
+	assert.equal(saved.n, 2, "the first batch is on record");
+	// Once the lock runs out, only the rest is sent.
+	db.raw.prepare("UPDATE nl_outbox SET locked_until = 0 WHERE status = 'sending'").run();
+	transport.sendBatch = send;
+	await nl.outbox.drain();
+	assert.equal(new Set(transport.sent.map((m) => JSON.stringify(m.to))).size, 4);
+	assert.equal(transport.sent.length, 4, "nobody got it twice");
+});
+
 test("send rate limit spreads a big send over minutes", async () => {
 	const { nl, transport } = await setup();
 	await nl.settings.update({ sendRatePerMinute: 7 });
@@ -297,6 +449,29 @@ test("publish → email: content entries become issues once", async () => {
 	assert.match(await page.text(), /Body text here/);
 });
 
+test("web archive: scripts in an HTML issue don't run on the site", async () => {
+	const { nl } = await setup();
+	await activeSubs(nl, 1);
+	const c = await nl.campaigns.createCampaign({
+		subject: "Html issue",
+		contentFormat: "html",
+		publishWeb: true,
+		content: `<style>p{color:red}</style><h2 style="color:#123456" onclick="alert(1)">Hello &amp; welcome</h2><script>alert(1)</script>
+<img src="https://site.test/a.png" alt="A" onerror="alert(1)"><svg><script>alert(1)</script></svg><iframe srcdoc="<script>alert(1)</script>"></iframe>
+<a href="java&#115;cript:alert(1)">bad</a> <a href="{{attr.x|javascript:alert(1)}}">tag</a> <a href="https://site.test/?a=1&amp;b=2" target="_blank">good</a>
+<table width="100%"><tr><td align="center">Cell {{first_name|friend}}</td></tr></table>`,
+	});
+	await nl.campaigns.startCampaign(c.id);
+	const slug = (await nl.campaigns.getCampaign(c.id))!.webSlug;
+	const page = await (await createNewsletterHandler(nl)(new Request(`https://example.test/newsletter/p/${slug}`))).text();
+	const issue = page.slice(page.indexOf('<div class="issue">'), page.indexOf("<hr style"));
+	assert.ok(!/<script|<svg|<iframe|<style|javascript:|\son[a-z]+=|alert\(1\)<\//i.test(issue), issue);
+	assert.match(issue, /<h2 style="color:#123456">Hello &amp; welcome<\/h2>/);
+	assert.match(issue, /<img src="https:\/\/site\.test\/a\.png" alt="A">/);
+	assert.match(issue, /<a href="https:\/\/site\.test\/\?a=1&amp;b=2" target="_blank">good<\/a>/);
+	assert.match(issue, /<table width="100%"><tr><td align="center">Cell friend<\/td><\/tr><\/table>/);
+});
+
 test("publish → email: a future send-at date schedules the issue instead of sending now", async () => {
 	const { nl, transport } = await setup();
 	await nl.settings.update({ autoSend: { collection: "tips", mode: "send", sendAtField: "issue_date", urlPattern: "/tips/{slug}" } });
@@ -343,6 +518,29 @@ test("public subscribe endpoint: honeypot, validation, JSON and referral cookie"
 	const bad = await handler(new Request("https://example.test/newsletter/subscribe", { method: "POST", body: JSON.stringify({ email: "nope" }), headers: { "content-type": "application/json" } }));
 	assert.equal(bad.status, 400);
 	assert.ok(transport.sent.some((m) => m.subject.startsWith("Confirm")));
+});
+
+test("the sign-up form gives subscribers and new readers the same answer", async () => {
+	const { nl } = await setup();
+	const [a] = await activeSubs(nl, 1);
+	const handler = createNewsletterHandler(nl);
+	const signUp = async (email: string) => {
+		const res = await handler(new Request("https://example.test/newsletter/subscribe", { method: "POST", body: JSON.stringify({ email }), headers: { "content-type": "application/json" } }));
+		return { status: res.status, body: await res.json() };
+	};
+	assert.deepEqual(await signUp(a.email), await signUp("new1@example.org"));
+	await nl.settings.update({ doubleOptIn: false });
+	assert.deepEqual(await signUp(a.email), await signUp("new2@example.org"));
+	await nl.subscribers.unsubscribe(a.id, "complaint");
+	assert.deepEqual(await signUp(a.email), await signUp("new3@example.org"));
+});
+
+test("referral links only redirect within the site", async () => {
+	const { nl } = await setup();
+	const handler = createNewsletterHandler(nl);
+	const to = async (target: string) => (await handler(new Request(`https://example.test/newsletter/r/abc?to=${encodeURIComponent(target)}`))).headers.get("location");
+	assert.equal(await to("/posts/one?x=1#top"), "/posts/one?x=1#top");
+	for (const target of ["https://other.test/", "//other.test", "/.//other.test"]) assert.equal(await to(target), "https://example.test", target);
 });
 
 test("preference center updates topics and name", async () => {

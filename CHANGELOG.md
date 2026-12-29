@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Web archive: HTML issues are cleaned with an allowlist before they are shown on the site. Scripts, styles, forms and embeds are left out; the emails are unchanged.
+- Markdown: text inside a link or image can no longer change the tag around it.
+- Sign-up: addresses that complained or hard-bounced get no new confirmation email. `subscribe()` returns the new status `suppressed` for them, and CSV import counts them as skipped. Staff can still re-add an address that bounced.
+- Sign-up: the form gives everyone the same answer. With double opt-in on, the JSON `status` is `pending` for people already on the list too.
+- Confirmation and welcome emails: names typed into the form are shown as text, never as Markdown.
+- SMTP: a failed login no longer puts credentials in the error message.
+- Sending: results are saved after each provider batch, and Resend batches carry an idempotency key.
+- Sending: a send to more than 100 readers no longer fails on D1's limit of 100 bound values per query.
+- Redirects refuse paths that point to another host.
+- Settings: only administrators see the webhook URL. Test sends skip suppressed addresses.
+
 ## 0.2.0 (2026-11-11)
 
 - `createNewsletterHandler({ afterConfirm })`: runs when a confirmation link is opened and can send the reader on (return a same-origin URL or a `Response`), e.g. to sign them in to a member account. It's told whether this open did the confirming and when the link was sent. Errors and cross-origin URLs fall back to the built-in page.

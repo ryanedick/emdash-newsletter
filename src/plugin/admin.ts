@@ -708,7 +708,7 @@ function providerFields(c: NewsletterConfig): Block[] {
 	return fields;
 }
 
-async function settingsPage(nl: Newsletter): Promise<AdminResponse> {
+async function settingsPage(nl: Newsletter, role: number): Promise<AdminResponse> {
 	const c = await nl.settings.stored();
 	const live = await nl.settings.get();
 	const provider = PROVIDERS.find((p) => p.type === live.provider?.type);
@@ -742,7 +742,8 @@ async function settingsPage(nl: Newsletter): Promise<AdminResponse> {
 							context(
 								`Point your provider's event webhook (bounces, complaints, unsubscribes) at this URL. ${provider?.type === "bird" ? "In Bird: Developers → Webhooks, events email.bounced, email.out_of_band_bounce, email.complained, email.unsubscribed, email.list_unsubscribed, email.rejected, email.delivered." : ""}`,
 							),
-							{ type: "code", code: webhookUrl, language: "bash" },
+							// The URL carries the key that authorizes events.
+							role >= 50 ? { type: "code", code: webhookUrl, language: "bash" } : context("Only administrators can see the URL."),
 							form(
 								"webhooks",
 								[
@@ -896,7 +897,7 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 	const ok = (r: AdminResponse, message: string): AdminResponse => ({ ...r, toast: { type: "success", message } });
 	const fail = (r: AdminResponse, message: string): AdminResponse => ({ ...r, toast: { type: "error", message } });
 
-	if (area === "nav") return renderPage(nl, verb === "" ? "/" : `${verb}${rest.length ? `:${rest.join(":")}` : ""}`);
+	if (area === "nav") return renderPage(nl, verb === "" ? "/" : `${verb}${rest.length ? `:${rest.join(":")}` : ""}`, role);
 	if (area === "queue" && verb === "run") {
 		const r = await nl.tick({ budgetMs: 20_000 });
 		return ok(await overviewPage(nl), `Sent ${r.outbox.sent}, retrying ${r.outbox.retried}, failed ${r.outbox.failed}${r.outbox.error ? ` (${r.outbox.error})` : ""}`);
@@ -968,11 +969,12 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 			case "add": {
 				const r = await nl.subscribers.subscribe({ email: str(v.email), firstName: str(v.first_name) || undefined, tags: tagList(v.tags), source: "admin", confirmed: bool(v.confirmed) });
 				if (r.status === "invalid_email") return fail(await subscribersPage(nl), "That email address isn't valid");
+				if (r.status === "suppressed") return fail(await subscribersPage(nl), "Not added: this address bounced or marked an email as spam before");
 				return ok(await subscribersPage(nl), r.status === "pending" ? "Added. A confirmation email is on its way." : r.status === "already_active" ? "Already subscribed" : "Added");
 			}
 			case "import": {
 				const r = await nl.subscribers.importCsv(str(v.csv), { tags: tagList(v.tags), status: str(v.status) === "pending" ? "pending" : "active" });
-				return ok(await subscribersPage(nl), `Imported: ${r.added} added, ${r.updated} updated, ${r.invalid} invalid`);
+				return ok(await subscribersPage(nl), `Imported: ${r.added} added, ${r.updated} updated, ${r.invalid} invalid${r.suppressed ? `, ${r.suppressed} skipped (bounced or complained before)` : ""}`);
 			}
 			case "export": {
 				const csv = await nl.subscribers.exportCsv({ status: (typeof i.value === "string" ? i.value : "") as never, limit: 5000 });
@@ -1089,13 +1091,13 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 	}
 
 	if (area === "settings") {
-		if (role < 50 && verb !== "verify") return fail(await settingsPage(nl), "Only administrators can change email settings");
+		if (role < 50 && verb !== "verify") return fail(await settingsPage(nl, role), "Only administrators can change email settings");
 		const c = await nl.settings.stored();
 		switch (verb) {
 			case "provider": {
 				const type = str(v.provider_type) as ProviderType;
 				const info = PROVIDERS.find((p) => p.type === type);
-				if (!info) return fail(await settingsPage(nl), "Choose a provider");
+				if (!info) return fail(await settingsPage(nl, role), "Choose a provider");
 				const provider: Record<string, unknown> = { type };
 				for (const f of info.fields) {
 					const raw = v[`p_${type}_${f.key}`];
@@ -1113,19 +1115,19 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 				for (const k of SECRET_KEYS) if (provider[k] === undefined) delete provider[k];
 				await nl.settings.update({ provider: provider as unknown as ProviderSettings });
 				const check = await nl.verifyProvider();
-				return check.ok ? ok(await settingsPage(nl), `Saved. ${check.detail}`) : fail(await settingsPage(nl), `Saved, but the check failed: ${check.detail}`);
+				return check.ok ? ok(await settingsPage(nl, role), `Saved. ${check.detail}`) : fail(await settingsPage(nl, role), `Saved, but the check failed: ${check.detail}`);
 			}
 			case "verify": {
 				const r = await nl.verifyProvider();
-				return r.ok ? ok(await settingsPage(nl), r.detail) : fail(await settingsPage(nl), r.detail);
+				return r.ok ? ok(await settingsPage(nl, role), r.detail) : fail(await settingsPage(nl, role), r.detail);
 			}
 			case "test": {
 				const r = await nl.sendProviderTest(str(v.to));
-				return r.ok ? ok(await settingsPage(nl), r.detail) : fail(await settingsPage(nl), r.detail);
+				return r.ok ? ok(await settingsPage(nl, role), r.detail) : fail(await settingsPage(nl, role), r.detail);
 			}
 			case "webhooks":
 				await nl.settings.update({ webhookSecrets: { bird: str(v.bird), resend: str(v.resend), mailgun: str(v.mailgun) } });
-				return ok(await settingsPage(nl), "Saved");
+				return ok(await settingsPage(nl, role), "Saved");
 			case "general":
 				await nl.settings.update({
 					publicationName: str(v.publicationName) || c.publicationName,
@@ -1142,13 +1144,13 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 					sendRatePerMinute: Math.max(1, int(v.sendRatePerMinute, 600)),
 					turnstileSecret: str(v.turnstileSecret),
 				});
-				return ok(await settingsPage(nl), "Saved");
+				return ok(await settingsPage(nl, role), "Saved");
 			case "emails":
 				await nl.settings.update({
 					confirmation: { subject: str(v.confirmSubject) || c.confirmation.subject, intro: str(v.confirmIntro) || c.confirmation.intro },
 					welcome: { enabled: bool(v.welcomeEnabled), subject: str(v.welcomeSubject) || c.welcome.subject, content: str(v.welcomeContent) || c.welcome.content },
 				});
-				return ok(await settingsPage(nl), "Saved");
+				return ok(await settingsPage(nl, role), "Saved");
 			case "autosend":
 				await nl.settings.update({
 					autoSend: {
@@ -1167,7 +1169,7 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 						webAccess: str(v.webAccess) === "members" ? "members" : "public",
 					},
 				});
-				return ok(await settingsPage(nl), "Saved");
+				return ok(await settingsPage(nl, role), "Saved");
 			case "referrals": {
 				const milestones = str(v.milestones)
 					.split(/\r?\n/)
@@ -1176,19 +1178,19 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 					.map((p) => ({ count: int(p[0]), reward: p[1], ...(p[2] && { tag: p[2] }) }))
 					.sort((a, b) => a.count - b.count);
 				await nl.settings.update({ referrals: { enabled: bool(v.enabled), milestones } });
-				return ok(await settingsPage(nl), "Saved");
+				return ok(await settingsPage(nl, role), "Saved");
 			}
 			case "sponsors":
 				await nl.settings.update({
 					sponsors: { enabled: bool(v.enabled), label: str(v.label) || "Sponsored by", hideForTags: tagList(v.hide), autoIssuesOnly: bool(v.autoOnly) },
 				});
-				return ok(await settingsPage(nl), "Saved");
+				return ok(await settingsPage(nl, role), "Saved");
 		}
 	}
-	return renderPage(nl, i.page ?? "/");
+	return renderPage(nl, i.page ?? "/", role);
 }
 
-async function renderPage(nl: Newsletter, page: string): Promise<AdminResponse> {
+async function renderPage(nl: Newsletter, page: string, role: number): Promise<AdminResponse> {
 	if (page.startsWith("widget")) return widget(nl);
 	switch (page.replace(/\/$/, "") || "/") {
 		case "/":
@@ -1204,7 +1206,7 @@ async function renderPage(nl: Newsletter, page: string): Promise<AdminResponse> 
 		case "/sponsors":
 			return sponsorsPage(nl);
 		case "/settings":
-			return settingsPage(nl);
+			return settingsPage(nl, role);
 		default:
 			return page === "newsletter-overview" ? widget(nl) : overviewPage(nl);
 	}
@@ -1214,14 +1216,14 @@ export async function handleAdmin(nl: Newsletter, input: unknown, user?: { role:
 	const i = (input ?? {}) as Interaction;
 	const role = user?.role ?? 0;
 	try {
-		if (i.type === "page_load") return await renderPage(nl, i.page ?? "/");
+		if (i.type === "page_load") return await renderPage(nl, i.page ?? "/", role);
 		if (i.type === "block_action" || i.type === "form_submit") return await act(nl, i, role);
-		return await renderPage(nl, "/");
+		return await renderPage(nl, "/", role);
 	} catch (err) {
 		const message = (err as Error)?.message ?? "Something went wrong";
 		let fallback: AdminResponse;
 		try {
-			fallback = await renderPage(nl, i.page ?? "/");
+			fallback = await renderPage(nl, i.page ?? "/", role);
 		} catch {
 			fallback = { blocks: [banner("The newsletter couldn't load", message, "error")] };
 		}
