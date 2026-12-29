@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createNewsletterHandler } from "../src/handler.ts";
 import { hmacSha256 } from "../src/crypto.ts";
 import { b64 } from "../src/util.ts";
-import { activeSubs, linksIn, setup } from "./helpers.ts";
+import { activeSubs, fakeTransport, linksIn, setup } from "./helpers.ts";
 
 test("double opt-in: subscribe sends a confirmation, the link activates", async () => {
 	const { nl, transport } = await setup();
@@ -324,6 +324,29 @@ test("transient send errors retry with backoff; permanent recipient errors bounc
 	const r2 = await nl.tick();
 	assert.equal(r2.outbox.sent, 1);
 	assert.equal((await nl.campaigns.getCampaign(c.id))?.status, "sent");
+});
+
+test("each provider batch is saved before the next one goes out", async () => {
+	const transport = fakeTransport(2);
+	const { db, nl } = await setup({ transport });
+	await activeSubs(nl, 4);
+	const c = await nl.campaigns.createCampaign({ subject: "S", content: "C" });
+	await nl.campaigns.startCampaign(c.id);
+	const send = transport.sendBatch;
+	let calls = 0;
+	transport.sendBatch = async (ms) => {
+		if (++calls === 2) throw new Error("the worker was stopped");
+		return send(ms);
+	};
+	await assert.rejects(nl.outbox.drain());
+	const saved = db.raw.prepare("SELECT COUNT(*) AS n FROM nl_outbox WHERE status = 'sent'").get() as { n: number };
+	assert.equal(saved.n, 2, "the first batch is on record");
+	// Once the lock runs out, only the rest is sent.
+	db.raw.prepare("UPDATE nl_outbox SET locked_until = 0 WHERE status = 'sending'").run();
+	transport.sendBatch = send;
+	await nl.outbox.drain();
+	assert.equal(new Set(transport.sent.map((m) => JSON.stringify(m.to))).size, 4);
+	assert.equal(transport.sent.length, 4, "nobody got it twice");
 });
 
 test("send rate limit spreads a big send over minutes", async () => {

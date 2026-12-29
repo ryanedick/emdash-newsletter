@@ -440,6 +440,12 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 			}
 		}
 
+		// Save after every batch, so a worker that dies mid-send repeats at most one.
+		const save = async () => {
+			const todo = updates.splice(0);
+			for (let i = 0; i < todo.length; i += 50) await core.db.batch(todo.slice(i, i + 50));
+		};
+		await save();
 		for (let i = 0; i < ready.length; i += chunk) {
 			const part = ready.slice(i, i + chunk);
 			const results = await transport.sendBatch(part.map((p) => p.msg));
@@ -476,8 +482,8 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 					}
 				}
 			});
+			await save();
 		}
-		for (let i = 0; i < updates.length; i += 50) await core.db.batch(updates.slice(i, i + 50));
 		if (opts.ids) break;
 	}
 	return result;
