@@ -98,7 +98,7 @@ Use 32 or more random characters, and **don't rotate it casually**: unsubscribe 
 
 SMTP has presets for Bird, SparkPost, Mailgun, Postmark, SendGrid, Resend, Amazon SES, Brevo and Google Workspace, plus a custom server. Cloudflare Workers block outbound port 25, so use 465, 587 or 2525.
 
-**Delivery events.** Point your provider's event webhook at the URL shown under **Email settings → Provider**. The URL includes a `?key=` token. For Bird, Resend and Mailgun, also paste the signing secret so each event's signature is checked. Hard bounces, spam complaints and provider unsubscribes then remove the reader automatically.
+**Delivery events.** Point your provider's event webhook at the URL shown to administrators under **Email settings → Provider**. The URL includes a `?key=` token. For Bird, Resend and Mailgun, also paste the signing secret so each event's signature is checked. Hard bounces, spam complaints and provider unsubscribes then remove the reader automatically.
 
 <details>
 <summary><strong>Bird setup, step by step</strong></summary>
