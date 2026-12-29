@@ -382,10 +382,14 @@ export async function drain(core: Core, opts: DrainOptions = {}): Promise<DrainR
 						skip(row, "missing payload");
 						continue;
 					}
-					// Confirmations go to pending/suppressed addresses on purpose, except hard bounces.
+					// Confirmations go to pending addresses on purpose, but never after a complaint or hard bounce.
 					const sub = row.subscriber_id ? subs.get(row.subscriber_id) : undefined;
 					if (sub?.status === "bounced" || sub?.status === "complained") {
 						skip(row, `subscriber ${sub.status}`);
+						continue;
+					}
+					if (sub && suppressed.has(row.email)) {
+						skip(row, "suppressed");
 						continue;
 					}
 					ready.push({

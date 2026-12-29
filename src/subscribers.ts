@@ -32,6 +32,8 @@ export type SubscribeResult =
 	| { status: "pending"; subscriber: Subscriber }
 	| { status: "active"; subscriber: Subscriber }
 	| { status: "already_active"; subscriber: Subscriber }
+	/** The address complained or hard-bounced. Nothing was changed or sent. */
+	| { status: "suppressed" }
 	| { status: "invalid_email" };
 
 const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) || null : null);
@@ -100,6 +102,11 @@ export async function subscribe(core: Core, input: SubscribeInput): Promise<Subs
 		return { status: "already_active", subscriber: sub };
 	}
 
+	// Anyone can type an address into the form, so that alone never lifts a
+	// complaint or bounce. Staff can still vouch for an address that bounced.
+	const block = await core.db.prepare(`SELECT reason FROM nl_suppressions WHERE email = ?`).bind(email).first<{ reason: string }>();
+	if (block && (block.reason === "complaint" || !input.confirmed)) return { status: "suppressed" };
+
 	if (!sub) {
 		let referredBy: string | null = null;
 		if (input.ref) {
@@ -132,7 +139,7 @@ export async function subscribe(core: Core, input: SubscribeInput): Promise<Subs
 		sub = (await getSubscriberByEmail(core, email))!;
 		await addTags(core, sub.id, [...(input.tags ?? []), ...(await topicTags(core, config, input.topics))], { trigger: false });
 	} else {
-		// Coming back after unsubscribing or bouncing: they must confirm again.
+		// Coming back after unsubscribing: they must confirm again.
 		await core.db
 			.prepare(
 				`UPDATE nl_subscribers SET status = 'pending', first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name),
@@ -516,6 +523,8 @@ export interface ImportResult {
 	updated: number;
 	invalid: number;
 	total: number;
+	/** Skipped because the address complained or bounced before. Only set when there are any. */
+	suppressed?: number;
 }
 
 /**
@@ -554,7 +563,7 @@ export async function importCsv(core: Core, csv: string, opts: { tags?: string[]
 			result.updated++;
 			continue;
 		}
-		await subscribe(core, {
+		const res = await subscribe(core, {
 			email,
 			firstName: first,
 			lastName: last,
@@ -563,7 +572,8 @@ export async function importCsv(core: Core, csv: string, opts: { tags?: string[]
 			attributes,
 			confirmed: opts.status !== "pending",
 		});
-		result.added++;
+		if (res.status === "suppressed") result.suppressed = (result.suppressed ?? 0) + 1;
+		else result.added++;
 	}
 	return result;
 }

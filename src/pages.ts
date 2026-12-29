@@ -62,7 +62,9 @@ export function preferencesPage(sub: Subscriber, topics: Topic[], action: string
 	const status =
 		sub.status === "active"
 			? ""
-			: `<p class="muted">You're currently <strong>${escapeHtml(sub.status)}</strong>. Saving with “Resubscribe” checked starts your emails again.</p>
+			: sub.status === "complained"
+				? `<p class="muted">You marked one of our emails as spam, so we've stopped emailing this address.</p>`
+				: `<p class="muted">You're currently <strong>${escapeHtml(sub.status)}</strong>. Saving with “Resubscribe” checked starts your emails again.</p>
 <label class="check"><input type="checkbox" name="resubscribe" value="1"><span>Resubscribe</span></label>`;
 	return `<h1>Email preferences</h1>${saved ? `<p role="status"><strong>Saved.</strong></p>` : ""}
 <p class="muted">For ${escapeHtml(sub.email)}</p>

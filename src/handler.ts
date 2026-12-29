@@ -177,7 +177,8 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 				ip,
 			});
 			if (res.status === "invalid_email") return reply(false, "That email address doesn't look right.");
-			if (res.status === "pending") return reply(true, "Check your inbox and tap the link to confirm your subscription.", 200, { status: "pending" });
+			// A suppressed address gets no email, but the visitor isn't told why.
+			if (res.status === "pending" || (res.status === "suppressed" && config.doubleOptIn)) return reply(true, "Check your inbox and tap the link to confirm your subscription.", 200, { status: "pending" });
 			if (res.status === "already_active") return reply(true, "You're already subscribed. Thanks for reading!", 200, { status: "active" });
 			return reply(true, "You're subscribed!", 200, { status: "active" });
 		}
@@ -235,10 +236,9 @@ export function createNewsletterHandler(nl: Newsletter, options: HandlerOptions 
 				const body = await readBody(request);
 				const chosen = Array.isArray(body.topics) ? body.topics : body.topics ? [body.topics] : [];
 				let updated = await nl.subscribers.updatePreferences(sub.id, { firstName: one(body.first_name), lastName: one(body.last_name), topics: topics.length ? chosen : undefined });
-				if (one(body.resubscribe) && sub.status !== "active") {
-					// Resubscribing from a signed link proves ownership, but complaints need a fresh opt-in.
-					if (sub.status === "complained") await nl.subscribers.subscribe({ email: sub.email, source: "preferences", ip: ipOf(request) });
-					else await nl.subscribers.activate(sub.id);
+				// Resubscribing from a signed link proves ownership, but a complaint stands.
+				if (one(body.resubscribe) && sub.status !== "active" && sub.status !== "complained") {
+					await nl.subscribers.activate(sub.id);
 					updated = await nl.subscribers.getSubscriber(sub.id, true);
 				}
 				return html("Preferences", preferencesPage(updated ?? sub, topics, action, await unsubscribeUrl(core, config, sub.id), true));

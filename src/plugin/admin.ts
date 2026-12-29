@@ -968,11 +968,12 @@ async function act(nl: Newsletter, i: Interaction, role: number): Promise<AdminR
 			case "add": {
 				const r = await nl.subscribers.subscribe({ email: str(v.email), firstName: str(v.first_name) || undefined, tags: tagList(v.tags), source: "admin", confirmed: bool(v.confirmed) });
 				if (r.status === "invalid_email") return fail(await subscribersPage(nl), "That email address isn't valid");
+				if (r.status === "suppressed") return fail(await subscribersPage(nl), "Not added: this address bounced or marked an email as spam before");
 				return ok(await subscribersPage(nl), r.status === "pending" ? "Added. A confirmation email is on its way." : r.status === "already_active" ? "Already subscribed" : "Added");
 			}
 			case "import": {
 				const r = await nl.subscribers.importCsv(str(v.csv), { tags: tagList(v.tags), status: str(v.status) === "pending" ? "pending" : "active" });
-				return ok(await subscribersPage(nl), `Imported: ${r.added} added, ${r.updated} updated, ${r.invalid} invalid`);
+				return ok(await subscribersPage(nl), `Imported: ${r.added} added, ${r.updated} updated, ${r.invalid} invalid${r.suppressed ? `, ${r.suppressed} skipped (bounced or complained before)` : ""}`);
 			}
 			case "export": {
 				const csv = await nl.subscribers.exportCsv({ status: (typeof i.value === "string" ? i.value : "") as never, limit: 5000 });

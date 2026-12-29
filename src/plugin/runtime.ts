@@ -156,7 +156,7 @@ export function createPlugin(options: PluginOptions = {}) {
 			"mcp/campaign-send": route(idInput, async (i) => summary(await (await getNewsletter()).campaigns.startCampaign(i.campaignId))),
 			"mcp/subscriber-add": route(subscriberInput, async (i) => {
 				const r = await (await getNewsletter()).subscribers.subscribe({ email: i.email, firstName: i.firstName, tags: i.tags, confirmed: i.confirmed, source: "mcp" });
-				return r.status === "invalid_email" ? { status: r.status } : { status: r.status, id: r.subscriber.id };
+				return "subscriber" in r ? { status: r.status, id: r.subscriber.id } : { status: r.status };
 			}),
 			"mcp/sponsors": route(sponsorListInput, async (i) => {
 				const nl = await getNewsletter();

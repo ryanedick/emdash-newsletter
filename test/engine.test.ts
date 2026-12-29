@@ -180,6 +180,61 @@ test("Bird webhook: signed hard bounce suppresses the reader", async () => {
 	assert.equal((await nl.analytics.campaignStats(c.id)).bounced, 1);
 });
 
+test("signing up again doesn't restart mail to an address that complained or bounced", async () => {
+	const { nl, transport } = await setup();
+	const [a, b] = await activeSubs(nl, 2);
+	await nl.subscribers.unsubscribe(a.id, "complaint");
+	await nl.subscribers.unsubscribe(b.id, "bounce");
+	const handler = createNewsletterHandler(nl);
+	const signUp = async (email: string) => {
+		const res = await handler(new Request("https://example.test/newsletter/subscribe", { method: "POST", body: JSON.stringify({ email }), headers: { "content-type": "application/json" } }));
+		return { status: res.status, body: await res.json() };
+	};
+	const fresh = await signUp("fresh@example.org");
+	assert.equal(transport.sent.length, 1);
+	assert.deepEqual(await signUp(a.email), fresh, "the visitor sees the same answer");
+	assert.deepEqual(await signUp(b.email), fresh);
+	assert.equal(transport.sent.length, 1, "no confirmation goes out");
+	assert.equal((await nl.subscribers.getSubscriber(a.id))?.status, "complained");
+	assert.equal((await nl.subscribers.getSubscriber(b.id))?.status, "bounced");
+	// Even when the subscriber was removed since.
+	await nl.subscribers.deleteSubscriber(a.id);
+	assert.equal((await nl.subscribers.subscribe({ email: a.email })).status, "suppressed");
+	assert.equal(await nl.subscribers.getSubscriberByEmail(a.email), null);
+	// Staff can still vouch for a bounced address, not for one that complained.
+	assert.equal((await nl.subscribers.subscribe({ email: a.email, confirmed: true })).status, "suppressed");
+	assert.equal((await nl.subscribers.subscribe({ email: b.email, confirmed: true })).status, "active");
+	assert.deepEqual(await nl.subscribers.importCsv(`email\n${a.email}\nnew@example.org\n`), { added: 1, updated: 0, invalid: 0, total: 2, suppressed: 1 });
+});
+
+test("queued confirmation and welcome emails skip suppressed addresses", async () => {
+	const { db, nl, transport } = await setup();
+	const [a] = await activeSubs(nl, 1);
+	db.raw.prepare("INSERT INTO nl_suppressions (email, reason, created_at) VALUES (?, 'complaint', 0)").run(a.email);
+	const mail = { subject: "S", html: "<p>H</p>", text: "H" };
+	await nl.outbox.enqueueTransactional({ email: a.email, subscriberId: a.id, ...mail });
+	const r = await nl.outbox.drain();
+	assert.equal(r.skipped, 1);
+	assert.equal(transport.sent.length, 0);
+});
+
+test("preference center: no resubscribe option after a complaint", async () => {
+	const { nl } = await setup();
+	const [a, b] = await activeSubs(nl, 2);
+	const { preferencesUrl } = await import("../src/links.ts");
+	const handler = createNewsletterHandler(nl);
+	const save = async (id: string) => {
+		const url = await preferencesUrl(nl.core, await nl.settings.get(), id);
+		const page = await (await handler(new Request(url))).text();
+		await handler(new Request(url, { method: "POST", body: new URLSearchParams({ resubscribe: "1" }) }));
+		return { offered: page.includes('name="resubscribe"'), status: (await nl.subscribers.getSubscriber(id))?.status };
+	};
+	await nl.subscribers.unsubscribe(a.id, "complaint");
+	await nl.subscribers.unsubscribe(b.id, "link");
+	assert.deepEqual(await save(a.id), { offered: false, status: "complained" });
+	assert.deepEqual(await save(b.id), { offered: true, status: "active" });
+});
+
 test("generic webhook requires the ?key token", async () => {
 	const { nl } = await setup();
 	const [a] = await activeSubs(nl, 1);
