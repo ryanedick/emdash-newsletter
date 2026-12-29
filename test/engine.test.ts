@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createNewsletterHandler } from "../src/handler.ts";
 import { hmacSha256 } from "../src/crypto.ts";
+import { drain, enqueueTransactional } from "../src/sender.ts";
 import { b64 } from "../src/util.ts";
 import { activeSubs, fakeTransport, linksIn, setup } from "./helpers.ts";
 
@@ -174,6 +175,46 @@ test("A/B subject test sends to a sample, then the winner goes to everyone else"
 	const rest = transport.sent.slice(testSize);
 	assert.ok(rest.every((m) => m.subject === (after?.abWinner === "b" ? "Subject B" : "Subject A")));
 	assert.equal(after?.status, "sent");
+});
+
+test("a list larger than D1's bound value limit is sent in full", async () => {
+	const { db, nl, transport } = await setup();
+	await nl.settings.update({
+		referrals: { enabled: true, milestones: [] },
+		sponsors: { enabled: true, autoIssuesOnly: false, hideForTags: ["plan:pro"] },
+	});
+	const date = new Date().toISOString().slice(0, 10);
+	assert.ok((await nl.sponsors.bookSponsorSlot({ date, sponsor: "Acme", headline: "Acme ad", url: "https://acme.example" })).ok);
+	const subs = await activeSubs(nl, 250);
+	// Readers past the first hundred, so a lookup that stopped there would miss them.
+	await nl.subscribers.addTags(subs[180].id, ["plan:pro"]);
+	db.raw.prepare("UPDATE nl_subscribers SET referred_by = ? WHERE id = ?").run(subs[190].id, subs[0].id);
+
+	const c = await nl.campaigns.createCampaign({ subject: "Big", content: "Referrals: {{ referral_count }}." });
+	await nl.campaigns.startCampaign(c.id);
+	// Suppressed after the campaign was queued, so only the sender can catch it.
+	db.raw.prepare("INSERT INTO nl_suppressions (email, reason, created_at) VALUES (?, 'complaint', 0)").run(subs[200].email);
+	const r = await nl.tick();
+
+	assert.deepEqual([r.outbox.sent, r.outbox.skipped], [249, 1]);
+	const to = new Map(transport.sent.map((m) => [typeof m.to === "string" ? m.to : (m.to as { email: string }).email, m]));
+	assert.equal(to.size, 249);
+	assert.ok(!to.has(subs[200].email), "the suppressed reader is left out");
+	assert.match(to.get(subs[190].email)!.text, /Referrals: 1\./);
+	assert.match(to.get(subs[189].email)!.text, /Referrals: 0\./);
+	assert.doesNotMatch(to.get(subs[180].email)!.html, /Acme ad/);
+	assert.match(to.get(subs[181].email)!.html, /Acme ad/);
+});
+
+test("drain accepts more outbox ids than D1's bound value limit", async () => {
+	const { nl, transport } = await setup();
+	const ids: string[] = [];
+	for (let i = 0; i < 150; i++) {
+		ids.push(await enqueueTransactional(nl.core, { email: `r${i}@example.org`, subject: "Hi", html: "<p>Hi</p>", text: "Hi" }));
+	}
+	const r = await drain(nl.core, { ids: ids.slice(1) });
+	assert.equal(r.sent, 149);
+	assert.ok(!transport.sent.some((m) => m.to === "r0@example.org"), "a row that wasn't asked for stays queued");
 });
 
 test("Bird webhook: signed hard bounce suppresses the reader", async () => {

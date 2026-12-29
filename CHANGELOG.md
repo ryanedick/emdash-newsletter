@@ -9,6 +9,7 @@
 - Confirmation and welcome emails: names typed into the form are shown as text, never as Markdown.
 - SMTP: a failed login no longer puts credentials in the error message.
 - Sending: results are saved after each provider batch, and Resend batches carry an idempotency key.
+- Sending: a send to more than 100 readers no longer fails on D1's limit of 100 bound values per query.
 - Redirects refuse paths that point to another host.
 - Settings: only administrators see the webhook URL. Test sends skip suppressed addresses.
 
