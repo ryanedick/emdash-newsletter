@@ -7,7 +7,7 @@ import { type SmtpSocket, type SocketConnect, smtpTransport } from "../src/trans
 import { b64 } from "../src/util.ts";
 
 /** Scripted SMTP server. Records the session; `respond` decides replies. */
-function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: boolean } = {}) {
+function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: boolean; loginOnly?: boolean } = {}) {
 	const log: string[] = [];
 	const messages: string[] = [];
 	let tlsActive = false;
@@ -17,6 +17,7 @@ function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: bo
 		tlsActive = options.secureTransport === "on";
 		let push!: (s: string) => void;
 		let inData = false;
+		let loginStep = 0;
 		let dataBuf = "";
 		const make = (): SmtpSocket => {
 			const readable = new ReadableStream<Uint8Array>({
@@ -46,11 +47,20 @@ function fakeSmtp(opts: { starttls?: boolean; rejectRcpt?: string; authFail?: bo
 						if (cmd === "EHLO") {
 							const caps = ["250-hello", "250-8BITMIME"];
 							if (opts.starttls && !tlsActive) caps.push("250-STARTTLS");
-							if (tlsActive || !opts.starttls) caps.push("250-AUTH PLAIN LOGIN");
+							if (tlsActive || !opts.starttls) caps.push(opts.loginOnly ? "250-AUTH LOGIN" : "250-AUTH PLAIN LOGIN");
 							caps.push("250 SIZE 1000");
 							push(`${caps.join("\r\n")}\r\n`);
 						} else if (cmd === "STARTTLS") push("220 ready\r\n");
-						else if (cmd === "AUTH") push(opts.authFail ? "535 5.7.8 bad credentials\r\n" : "235 ok\r\n");
+						else if (line === "AUTH LOGIN") {
+							loginStep = 1;
+							push("334 VXNlcm5hbWU6\r\n");
+						} else if (loginStep === 1) {
+							loginStep = 2;
+							push("334 UGFzc3dvcmQ6\r\n");
+						} else if (loginStep === 2) {
+							loginStep = 0;
+							push(opts.authFail ? "535 5.7.8 bad credentials\r\n" : "235 ok\r\n");
+						} else if (cmd === "AUTH") push(opts.authFail ? "535 5.7.8 bad credentials\r\n" : "235 ok\r\n");
 						else if (cmd === "MAIL") push("250 ok\r\n");
 						else if (cmd === "RCPT") push(opts.rejectRcpt && line.includes(opts.rejectRcpt) ? "550 5.1.1 no such user\r\n" : "250 ok\r\n");
 						else if (cmd === "DATA") {
@@ -124,6 +134,21 @@ test("SMTP: bad credentials fail the whole batch without retry", async () => {
 	const r = await t.sendBatch([msg("a@example.org"), msg("b@example.org")]);
 	assert.ok(r.every((x) => !x.ok && !x.error.retryable));
 	assert.equal(server.messages.length, 0);
+});
+
+test("SMTP: a failed login never puts the username or password in the error", async () => {
+	for (const loginOnly of [true, false]) {
+		const server = fakeSmtp({ authFail: true, loginOnly });
+		const t = smtpTransport({ host: "smtp.test", port: 465, security: "tls", username: "mail-user", password: "mail-pass", connect: server.connect });
+		const [r] = await t.sendBatch([msg("a@example.org")]);
+		const text = `${!r.ok && r.error.message} ${(await t.verify!()).detail}`;
+		assert.match(text, loginOnly ? /535 after AUTH LOGIN password/ : /535 after AUTH PLAIN/);
+		for (const secret of ["mail-user", "mail-pass"]) {
+			assert.ok(!text.includes(secret));
+			assert.ok(!text.includes(b64.encode(new TextEncoder().encode(secret))));
+		}
+		assert.ok(!text.includes(b64.encode(new TextEncoder().encode("\u0000mail-user\u0000mail-pass"))));
+	}
 });
 
 test("SMTP: refuses credentials over plaintext", () => {
